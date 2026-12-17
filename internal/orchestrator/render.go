@@ -82,38 +82,7 @@ var hostFuncs = template.FuncMap{
 // renderComposeFile writes the compose file the app is started with: the template
 // evaluated on this board, with its includes merged in.
 func renderComposeFile(ctx context.Context, arduinoApp *app.ArduinoApp, env, secrets types.Mapping, projectName string) (*types.Project, error) {
-	// The overrides are a second compose file, merged over the main one. It is absent
-	// when no included compose declares a service.
-	templateFiles := paths.PathList{arduinoApp.AppComposeTemplateFilePath()}
-	if override := arduinoApp.AppComposeOverrideTemplateFilePath(); override.Exist() {
-		templateFiles.Add(override)
-	}
-
-	configFiles := make([]types.ConfigFile, 0, len(templateFiles))
-	for _, templateFile := range templateFiles {
-		content, err := templateFile.ReadFile()
-		if err != nil {
-			return nil, fmt.Errorf("cannot read %s: %w", templateFile, err)
-		}
-		rendered, err := renderComposeTemplate(content)
-		if err != nil {
-			return nil, fmt.Errorf("cannot render %s: %w", templateFile, err)
-		}
-		configFiles = append(configFiles, types.ConfigFile{Filename: templateFile.String(), Content: rendered})
-	}
-
-	prj, err := loader.LoadWithContext(ctx,
-		types.ConfigDetails{
-			ConfigFiles: configFiles,
-			// The templates and the composes they include live here.
-			WorkingDir: arduinoApp.ProvisioningStateDir().String(),
-			// Only what we answer: every other variable of every compose file was
-			// substituted when the app was resolved.
-			Environment: secrets.Clone().Merge(env),
-		},
-		// Relative paths are resolved now: the rendered file is read from elsewhere.
-		func(o *loader.Options) { o.ResolvePaths = true; o.SetProjectName(projectName, true) },
-	)
+	prj, err := renderComposeProject(ctx, arduinoApp, secrets.Clone().Merge(env), projectName, hostFuncs)
 	if err != nil {
 		return nil, err
 	}
@@ -134,6 +103,43 @@ func renderComposeFile(ctx context.Context, arduinoApp *app.ArduinoApp, env, sec
 	slog.Debug("wrote the app compose file", slog.String("path", composeFile.String()))
 
 	return prj, nil
+}
+
+// renderComposeProject evaluates the templates of an app: funcs answers their expressions and
+// env their variables.
+func renderComposeProject(ctx context.Context, arduinoApp *app.ArduinoApp, env types.Mapping, projectName string, funcs template.FuncMap) (*types.Project, error) {
+	// The overrides are a second compose file, merged over the main one. It is absent
+	// when no included compose declares a service.
+	templateFiles := paths.PathList{arduinoApp.AppComposeTemplateFilePath()}
+	if override := arduinoApp.AppComposeOverrideTemplateFilePath(); override.Exist() {
+		templateFiles.Add(override)
+	}
+
+	configFiles := make([]types.ConfigFile, 0, len(templateFiles))
+	for _, templateFile := range templateFiles {
+		content, err := templateFile.ReadFile()
+		if err != nil {
+			return nil, fmt.Errorf("cannot read %s: %w", templateFile, err)
+		}
+		rendered, err := renderComposeTemplate(content, funcs)
+		if err != nil {
+			return nil, fmt.Errorf("cannot render %s: %w", templateFile, err)
+		}
+		configFiles = append(configFiles, types.ConfigFile{Filename: templateFile.String(), Content: rendered})
+	}
+
+	return loader.LoadWithContext(ctx,
+		types.ConfigDetails{
+			ConfigFiles: configFiles,
+			// The templates and the composes they include live here.
+			WorkingDir: arduinoApp.ProvisioningStateDir().String(),
+			// Only what we answer: every other variable of every compose file was
+			// substituted when the app was resolved.
+			Environment: env,
+		},
+		// Relative paths are resolved now: the rendered file is read from elsewhere.
+		func(o *loader.Options) { o.ResolvePaths = true; o.SetProjectName(projectName, true) },
+	)
 }
 
 // startedProject reads back the compose file the app was last started with, nil when it
@@ -159,23 +165,23 @@ func startedProject(ctx context.Context, arduinoApp *app.ArduinoApp, projectName
 
 // renderComposeTemplate evaluates the expressions of a compose template: a value
 // becomes what it renders to, and a list item that renders to nothing is dropped.
-func renderComposeTemplate(content []byte) ([]byte, error) {
+func renderComposeTemplate(content []byte, funcs template.FuncMap) ([]byte, error) {
 	var document any
 	if err := yaml.Unmarshal(content, &document); err != nil {
 		return nil, err
 	}
-	document, err := renderComposeNode(document)
+	document, err := renderComposeNode(document, funcs)
 	if err != nil {
 		return nil, err
 	}
 	return yaml.Marshal(document)
 }
 
-func renderComposeNode(node any) (any, error) {
+func renderComposeNode(node any, funcs template.FuncMap) (any, error) {
 	switch value := node.(type) {
 	case map[string]any:
 		for key, child := range value {
-			rendered, err := renderComposeNode(child)
+			rendered, err := renderComposeNode(child, funcs)
 			if err != nil {
 				return nil, err
 			}
@@ -197,7 +203,7 @@ func renderComposeNode(node any) (any, error) {
 			expression, isExpression := child.(string)
 			isExpression = isExpression && strings.HasPrefix(expression, exprPrefix)
 
-			item, err := renderComposeNode(child)
+			item, err := renderComposeNode(child, funcs)
 			if err != nil {
 				return nil, err
 			}
@@ -224,7 +230,7 @@ func renderComposeNode(node any) (any, error) {
 		return items, nil
 
 	case string:
-		return renderComposeValue(value)
+		return renderComposeValue(value, funcs)
 
 	default:
 		return node, nil
@@ -234,13 +240,13 @@ func renderComposeNode(node any) (any, error) {
 // renderComposeValue evaluates a value the resolve step marked as an expression. Any
 // other value is what it says, {{ }} and all: an app is free to carry a template of its
 // own in a brick variable, and it is none of our business.
-func renderComposeValue(value string) (any, error) {
+func renderComposeValue(value string, funcs template.FuncMap) (any, error) {
 	expression, marked := strings.CutPrefix(value, exprPrefix)
 	if !marked {
 		return value, nil
 	}
 	// An unknown function is an error here, before anything is started.
-	parsed, err := template.New("compose").Funcs(hostFuncs).Parse(expression)
+	parsed, err := template.New("compose").Funcs(funcs).Parse(expression)
 	if err != nil {
 		return nil, err
 	}

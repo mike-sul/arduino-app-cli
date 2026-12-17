@@ -25,7 +25,7 @@ import (
 func render(t *testing.T, template string) map[string]any {
 	t.Helper()
 
-	rendered, err := renderComposeTemplate([]byte(template))
+	rendered, err := renderComposeTemplate([]byte(template), hostFuncs)
 	require.NoError(t, err)
 
 	var document map[string]any
@@ -162,7 +162,7 @@ services:
 	})
 
 	t.Run("an unknown function is an error", func(t *testing.T) {
-		_, err := renderComposeTemplate([]byte("services:\n  main:\n    image: '" + exprPrefix + "{{ notAFunction \"x\" }}'\n"))
+		_, err := renderComposeTemplate([]byte("services:\n  main:\n    image: '"+exprPrefix+"{{ notAFunction \"x\" }}'\n"), hostFuncs)
 		require.ErrorContains(t, err, `function "notAFunction" not defined`)
 	})
 }
