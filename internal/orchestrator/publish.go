@@ -6,13 +6,16 @@
 package orchestrator
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/bzip2"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +32,7 @@ import (
 	"github.com/arduino/arduino-app-cli/internal/orchestrator/bricksindex"
 	"github.com/arduino/arduino-app-cli/internal/orchestrator/config"
 	"github.com/arduino/arduino-app-cli/internal/orchestrator/modelsindex"
+	"github.com/arduino/arduino-app-cli/internal/platform"
 	"github.com/arduino/arduino-app-cli/pkg/release"
 )
 
@@ -58,6 +62,9 @@ var publishedDeviceMajors = map[string]string{
 	"ttyUSB":      "188",
 	"drm":         "226",
 }
+
+// publishedSketchDir is where the app folder holds what the sketch service flashes.
+const publishedSketchDir = ".cache/sketch"
 
 // publishFuncs answers the expressions of a compose template without reading this board.
 var publishFuncs = template.FuncMap{
@@ -100,11 +107,11 @@ func PublishApp(
 		return PublishAppResult{}, fmt.Errorf("%w: %q must end with a tag and have no digest", ErrBadRequest, req.Ref)
 	}
 
-	_, bricksIndex, _, modelsIndex, err := targetIndexes(cfg, docker, req.Target)
+	plat, bricksIndex, _, modelsIndex, err := targetIndexes(cfg, docker, req.Target)
 	if err != nil {
 		return PublishAppResult{}, err
 	}
-	if err := checkPublishable(ctx, appToPublish, bricksIndex, modelsIndex); err != nil {
+	if err := checkPublishable(ctx, appToPublish, plat, bricksIndex, modelsIndex); err != nil {
 		return PublishAppResult{}, err
 	}
 
@@ -127,7 +134,7 @@ func PublishApp(
 	if err := unpackRelease(stream, workDir.Join("app"+release.ReleaseArchiveExt), appDir); err != nil {
 		return PublishAppResult{}, err
 	}
-	if err := writePublishedCompose(ctx, appDir, cfg); err != nil {
+	if err := writePublishedCompose(ctx, appDir, plat, cfg); err != nil {
 		return PublishAppResult{}, fmt.Errorf("failed to write the compose file: %w", err)
 	}
 
@@ -150,14 +157,20 @@ func PublishApp(
 
 // checkPublishable refuses an app needing something a compose app does not carry yet. The
 // errors are joined, so that every issue is reported at once.
-func checkPublishable(ctx context.Context, arduinoApp app.ArduinoApp, bricksIndex *bricksindex.BricksIndex, modelsIndex *modelsindex.ModelsIndex) error {
+func checkPublishable(ctx context.Context, arduinoApp app.ArduinoApp, plat platform.Platform, bricksIndex *bricksindex.BricksIndex, modelsIndex *modelsindex.ModelsIndex) error {
 	var issues error
 	refuse := func(format string, args ...any) {
 		issues = errors.Join(issues, fmt.Errorf("%w: cannot publish: "+format, append([]any{ErrBadRequest}, args...)...))
 	}
 
 	if _, hasSketch := arduinoApp.GetSketchPath(); hasSketch {
-		refuse("the app has a sketch, which nothing would upload to the microcontroller")
+		// Flashing from a container is verified on this board only.
+		if plat.BoardName != platform.BoardVentunoQ {
+			refuse("the app has a sketch, which is supported for %s only", platform.BoardVentunoQ)
+		}
+		if arduinoApp.MainPythonFile == nil {
+			refuse("the app has a sketch and no python code")
+		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(arduinoApp.Secrets(bricksIndex))) {
 		refuse("the app uses the secret %s, which would be readable by anyone who can pull the app", name)
@@ -211,7 +224,7 @@ func unpackRelease(stream io.ReadCloser, archive, appDir *paths.Path) error {
 
 // writePublishedCompose replaces the compose templates of the unpacked release with the compose
 // file of the published app.
-func writePublishedCompose(ctx context.Context, appDir *paths.Path, cfg config.Configuration) error {
+func writePublishedCompose(ctx context.Context, appDir *paths.Path, plat platform.Platform, cfg config.Configuration) error {
 	arduinoApp, err := app.Load(appDir)
 	if err != nil {
 		return err
@@ -239,6 +252,16 @@ func writePublishedCompose(ctx context.Context, appDir *paths.Path, cfg config.C
 		prj.Services[name] = publishedService(service, appDir, modelDirs)
 	}
 	publishedResourceNames(prj, projectName)
+
+	if _, hasSketch := arduinoApp.GetSketchPath(); hasSketch {
+		firmware := arduinoApp.ProvisioningStateDir().Join(ReleaseFirmwareFileName)
+		if err := unpackFirmware(firmware, appDir.Join(publishedSketchDir)); err != nil {
+			return err
+		}
+		if err := addSketchService(prj, plat); err != nil {
+			return err
+		}
+	}
 
 	data, err := publishedYAML(prj)
 	if err != nil {
@@ -287,6 +310,91 @@ func publishedService(service types.ServiceConfig, appDir *paths.Path, modelDirs
 		}
 	}
 	return service
+}
+
+// addSketchService adds the one-shot service that flashes the microcontroller, and makes the app
+// wait for it. It has to run at every start: the sketch waits for the last step of the flash
+// script after each boot. A sketch already in flash is not written again.
+func addSketchService(prj *types.Project, plat platform.Platform) error {
+	const name = "sketch"
+	if _, taken := prj.Services[name]; taken {
+		return fmt.Errorf("%w: cannot publish: a brick has a service named %q", ErrBadRequest, name)
+	}
+	main, ok := prj.Services["main"]
+	if !ok {
+		return errors.New("the compose file has no main service")
+	}
+	if main.DependsOn == nil {
+		main.DependsOn = types.DependsOnConfig{}
+	}
+	main.DependsOn[name] = types.ServiceDependency{Condition: types.ServiceConditionCompletedSuccessfully, Required: true}
+	prj.Services["main"] = main
+
+	// The device brings openocd, as its configuration describes the wiring of the board.
+	const openocd = "/opt/openocd"
+	gpio := "/dev/" + plat.Micro.ResetPin.Chip
+	prj.Services[name] = types.ServiceConfig{
+		Name:       name,
+		Image:      main.Image, // any image with a libc does, and this one is on the device already
+		Entrypoint: types.ShellCommand{openocd + "/bin/openocd"},
+		Command: types.ShellCommand{
+			"-s", openocd, "-s", openocd + "/share/openocd/scripts", "-f", "openocd_gpiod.cfg",
+			"-c", "set filename0 /sketch/loader.elf", "-c", "set filename1 /sketch/sketch.bin",
+			"-f", "/sketch/flash_sketch.cfg",
+		},
+		User:        publishedAppUser,
+		CapDrop:     []string{"ALL"},
+		NetworkMode: "none",
+		Logging:     main.Logging,
+		Devices:     []types.DeviceMapping{{Source: gpio, Target: gpio, Permissions: "rw"}},
+		Volumes: []types.ServiceVolumeConfig{
+			{Type: types.VolumeTypeBind, Source: openocd, Target: openocd, ReadOnly: true, Bind: &types.ServiceVolumeBind{CreateHostPath: false}},
+			{Type: types.VolumeTypeBind, Source: "./" + publishedSketchDir, Target: "/sketch", ReadOnly: true},
+		},
+	}
+	return nil
+}
+
+// unpackFirmware replaces the firmware file of a release, which only arduino-cli reads, with the
+// three files in it that openocd needs.
+func unpackFirmware(firmware, destDir *paths.Path) error {
+	file, err := firmware.Open()
+	if err != nil {
+		return fmt.Errorf("failed to open the compiled sketch: %w", err)
+	}
+	defer file.Close()
+	if err := destDir.MkdirAll(); err != nil {
+		return err
+	}
+
+	missing := map[string]string{".elf": "loader.elf", ".bin": "sketch.bin", ".cfg": "flash_sketch.cfg"}
+	reader := tar.NewReader(bzip2.NewReader(file))
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read the compiled sketch: %w", err)
+		}
+		ext := path.Ext(header.Name)
+		name, needed := missing[ext]
+		if header.Typeflag != tar.TypeReg || !needed {
+			continue
+		}
+		data, err := io.ReadAll(reader)
+		if err != nil {
+			return fmt.Errorf("failed to read the compiled sketch: %w", err)
+		}
+		if err := destDir.Join(name).WriteFile(data); err != nil {
+			return err
+		}
+		delete(missing, ext)
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("the compiled sketch has no %s", strings.Join(slices.Sorted(maps.Keys(missing)), ", "))
+	}
+	return firmware.Remove()
 }
 
 func isWithin(path string, dir *paths.Path) bool {

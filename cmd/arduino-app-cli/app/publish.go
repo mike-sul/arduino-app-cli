@@ -33,8 +33,11 @@ A compose app is the app folder, its python environment and a docker-compose.yml
 with the images pinned by digest. A device needs docker and composectl to run it,
 and not this tool. The name in the reference is the name of the app on the device.
 
-An app with a sketch, a secret, a third-party brick or a model that is not part of
-a container image cannot be published.
+The sketch of an app is flashed each time the app starts, with the openocd of the
+device. It is supported for the ventunoq only.
+
+An app with a secret, a third-party brick or a model that is not part of a container
+image cannot be published.
 
 To update an app on a device, stop it before installing the new version. The
 containers run the app from its folder, so a running app would see the files
