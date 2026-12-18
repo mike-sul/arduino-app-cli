@@ -6,6 +6,7 @@
 package orchestrator
 
 import (
+	"encoding/base64"
 	"testing"
 
 	"github.com/arduino/go-paths-helper"
@@ -20,12 +21,18 @@ import (
 	"github.com/arduino/arduino-app-cli/internal/platform"
 )
 
+// testFirmware is a sketch.fw as arduino-cli writes it, with a word in place of each binary.
+const testFirmware = "QlpoOTFBWSZTWTreRc8AAb/fgMmAQQP/gEgoAQD//9+6BIgwAVgKiNJTEY9SMAIwTTCNDTJgwA00aDTEAAADIARRJNpKfoRPGRRgn6k/VPRPSNqHpPjx8uWpiDW7Ui9Crl7SLz/06kQcN+kieGNNHANabRDeWwViCELXShCKQKRAvYhrQoJG70+efOROXPDRJM0YP1oegwwxOoN2wVMIEU88KeGeeefHgiEQBF9/dEn1lpDEUymmp0VoVqGdK2RAdqdiVtS2Pk0mjIWQmm6U2whx5nFCcXofsPdfX15BNwPf51D2nJtP7lYfcGp73he3IfiwGi6tmk/gWPS6y5mqM1d4eh1q0YTjOAkH11xEDgCGGVMgi/mQdQLh4MF0YhVn3UWxn+ku670McDchrB1iUd4YvVDAxQ7n7bPDt+MlA3F3JFOFCQOt5Fzw"
+
 func TestWritePublishedCompose(t *testing.T) {
 	cfg := setTestOrchestratorConfig(t)
 	appDir := paths.New(t.TempDir())
 	require.NoError(t, appDir.Join("python").MkdirAll())
 	require.NoError(t, appDir.Join("python", "main.py").WriteFile([]byte("")))
 	require.NoError(t, appDir.Join("app.yaml").WriteFile([]byte("name: my-app\nbricks:\n- arduino:detector\n")))
+	require.NoError(t, appDir.Join("sketch").MkdirAll())
+	require.NoError(t, appDir.Join("sketch", "sketch.ino").WriteFile([]byte("")))
+	require.NoError(t, appDir.Join("sketch", "sketch.yaml").WriteFile([]byte("")))
 	arduinoApp, err := app.Load(appDir)
 	require.NoError(t, err)
 
@@ -59,11 +66,14 @@ volumes:
 	require.NoError(t, stateDir.Join(".venv").MkdirAll())
 	require.NoError(t, stateDir.Join("models-list.yaml").WriteFile([]byte("models: []\n")))
 	require.NoError(t, appDir.Join(app.ReleaseManifestFileName).WriteFile([]byte("schema: 1\nname: my-app\ntarget: unoq\n")))
+	firmware, err := base64.StdEncoding.DecodeString(testFirmware)
+	require.NoError(t, err)
+	require.NoError(t, stateDir.Join(ReleaseFirmwareFileName).WriteFile(firmware))
 	board, _ := platform.ForBoard(platform.BoardVentunoQ)
 	require.NoError(t, generateComposeTemplate(&arduinoApp, stateDir, bricksIndex, servicesIndex, "python-apps-base:1",
 		cfg, types.Mapping{"CUSTOM_MODEL_PATH": "/home/arduino/custom"}, board, false))
 
-	require.NoError(t, writePublishedCompose(t.Context(), appDir, cfg))
+	require.NoError(t, writePublishedCompose(t.Context(), appDir, board, cfg))
 
 	published, err := appDir.Join(publishedComposeFileName).ReadFile()
 	require.NoError(t, err)
@@ -80,6 +90,7 @@ services:
     user: "0:0"
     depends_on:
       runner: {condition: service_started, required: true}
+      sketch: {condition: service_completed_successfully, required: true}
     device_cgroup_rules:
     - c 226:* rmw
     - c 81:* rmw
@@ -105,12 +116,42 @@ services:
     - {type: bind, source: ./assets, target: /assets, bind: {}}
     - {type: bind, source: /usr/share/qcom, target: /usr/share/qcom, bind: {}}
     - {type: volume, source: cache, target: /cache, volume: {}}
+  sketch:
+    image: python-apps-base:1
+    entrypoint: [/opt/openocd/bin/openocd]
+    command:
+    - -s
+    - /opt/openocd
+    - -s
+    - /opt/openocd/share/openocd/scripts
+    - -f
+    - openocd_gpiod.cfg
+    - -c
+    - set filename0 /sketch/loader.elf
+    - -c
+    - set filename1 /sketch/sketch.bin
+    - -f
+    - /sketch/flash_sketch.cfg
+    user: "0:0"
+    cap_drop: [ALL]
+    network_mode: none
+    logging: {driver: json-file, options: {max-file: "2", max-size: 5m}}
+    devices: ["/dev/gpiochip2:/dev/gpiochip2:rw"]
+    volumes:
+    - {type: bind, source: /opt/openocd, target: /opt/openocd, read_only: true, bind: {create_host_path: false}}
+    - {type: bind, source: ./.cache/sketch, target: /sketch, read_only: true}
 `, string(published))
 
 	left, err := stateDir.ReadDir()
 	require.NoError(t, err)
-	require.Len(t, left, 1, "only the python environment ships")
+	left.Sort()
+	require.Len(t, left, 2, "only the python environment and the sketch ship")
 	assert.Equal(t, ".venv", left[0].Base())
+	for name, content := range map[string]string{"loader.elf": "loader", "sketch.bin": "sketch", "flash_sketch.cfg": "script"} {
+		data, err := appDir.Join(publishedSketchDir, name).ReadFile()
+		require.NoError(t, err)
+		assert.Equal(t, content, string(data))
+	}
 	assert.False(t, appDir.Join(app.ReleaseManifestFileName).Exist())
 }
 
@@ -160,7 +201,7 @@ handlers:
 	modelsIndex, err := modelsindex.Load(board, assetDir, cfg.ModelsDir(), cfg.CustomModelsDir(), nil, cfg)
 	require.NoError(t, err)
 
-	check := func(sketch bool, bricks ...string) error {
+	check := func(boardName string, sketch bool, bricks ...string) error {
 		appDir := paths.New(t.TempDir())
 		if sketch {
 			appDir = createTestAppWithSketch(t)
@@ -173,12 +214,13 @@ handlers:
 		for _, id := range bricks {
 			arduinoApp.Descriptor.Bricks = append(arduinoApp.Descriptor.Bricks, app.Brick{ID: id})
 		}
-		return checkPublishable(t.Context(), arduinoApp, bricksIndex, modelsIndex)
+		target, _ := platform.ForBoard(boardName)
+		return checkPublishable(t.Context(), arduinoApp, target, bricksIndex, modelsIndex)
 	}
 
-	require.NoError(t, check(false, "arduino:plain", "arduino:image_model"))
+	require.NoError(t, check(platform.BoardVentunoQ, true, "arduino:plain", "arduino:image_model"))
 
-	err = check(true, "arduino:secret", "arduino:board_model", "acme:third_party")
+	err = check(platform.BoardUnoQ, true, "arduino:secret", "arduino:board_model", "acme:third_party")
 	require.ErrorIs(t, err, ErrBadRequest)
 	for _, issue := range []string{"sketch", "API_KEY", "model downloaded", "acme:third_party"} {
 		assert.ErrorContains(t, err, issue)
