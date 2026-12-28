@@ -105,6 +105,7 @@ services:
     - {type: bind, source: ., target: /app}
     - {type: bind, source: /dev, target: /dev}
     - {type: bind, source: /run/udev, target: /run/udev, read_only: true, bind: {create_host_path: false}}
+    - {type: bind, source: /var/run/arduino-router.sock, target: /var/run/arduino-router.sock, bind: {create_host_path: false}}
   runner:
     image: arduino/runner:1
     command: [sh, -c, "echo $$HOME"]

@@ -49,9 +49,10 @@ const publishArch = "arm64"
 // images, so a user relying on them would not reach the devices; root also owns the app folder.
 const publishedAppUser = "0:0"
 
-// publishedMounts are the optional host paths a published app keeps. The others exist only on
-// some boards, or only while a user is logged in.
-var publishedMounts = []string{"/run/udev"}
+// publishedMounts are the optional host paths a published app keeps: udev, and the socket of the
+// router the app reaches its sketch through. The others exist only on some boards, or only while
+// a user is logged in.
+var publishedMounts = []string{"/run/udev", "/var/run/arduino-router.sock"}
 
 // publishedDeviceMajors are the device numbers the kernel fixes. Any other one is assigned at
 // boot: a service needing such a device lists it under devices.

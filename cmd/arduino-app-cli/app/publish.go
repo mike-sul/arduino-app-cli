@@ -30,8 +30,9 @@ func newPublishCmd(cfg config.Configuration) *cobra.Command {
 		Long: `Publish an Arduino App to a container registry as a compose app.
 
 A compose app is the app folder, its python environment and a docker-compose.yml
-with the images pinned by digest. A device needs docker and composectl to run it,
-and not this tool. The name in the reference is the name of the app on the device.
+with the images pinned by digest. A device needs docker, composectl and the Arduino
+router to run it, and not this tool. The name in the reference is the name of the app
+on the device.
 
 The sketch of an app is flashed each time the app starts, with the openocd of the
 device. It is supported for the ventunoq only.
